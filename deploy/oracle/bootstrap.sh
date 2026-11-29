@@ -25,10 +25,13 @@ if ! swapon --show | grep -q /swapfile; then
   grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
 fi
 
-# --- packages ---
+# --- packages (first boot: wait for cloud-init / unattended-upgrades to release apt) ---
+log "waiting for first-boot tasks"
+cloud-init status --wait >/dev/null 2>&1 || true
+APT="apt-get -o DPkg::Lock::Timeout=1200 -q"
 log "installing docker, caddy, sqlite3"
-apt-get update -q
-apt-get install -yq docker.io docker-compose-v2 docker-buildx caddy sqlite3 curl jq netfilter-persistent iptables-persistent >/dev/null
+$APT update
+$APT install -y docker.io docker-compose-v2 docker-buildx caddy sqlite3 curl jq netfilter-persistent iptables-persistent >/dev/null
 systemctl enable --now docker
 
 # --- host firewall: Oracle Ubuntu images reject everything except 22 by default ---
@@ -66,6 +69,23 @@ $HOST {
 EOF
 systemctl enable caddy >/dev/null 2>&1
 systemctl restart caddy
+
+# If Let's Encrypt can't issue for sslip.io (e.g. rate limit), fall back to nip.io.
+https_ok() { for i in $(seq 1 18); do curl -fsS "https://$1/health" >/dev/null 2>&1 && return 0; sleep 10; done; return 1; }
+if ! https_ok "$HOST"; then
+  ALT="${HOST%.sslip.io}.nip.io"
+  log "HTTPS for $HOST not ready; trying $ALT"
+  sed -i "s/^$HOST {/$ALT {/" /etc/caddy/Caddyfile
+  systemctl restart caddy
+  if https_ok "$ALT"; then
+    HOST="$ALT"; echo "$HOST" > /etc/careerpilot.host
+    sed -i "s#^JOBOPS_PUBLIC_BASE_URL=.*#JOBOPS_PUBLIC_BASE_URL=https://$HOST#" "$APP/.env"
+    (cd "$APP" && docker compose -f compose.oracle.yml up -d >/dev/null)
+  else
+    sed -i "s/^$ALT {/$HOST {/" /etc/caddy/Caddyfile; systemctl restart caddy
+    log "WARNING: HTTPS certificate not issued yet"
+  fi
+fi
 
 # --- nightly backups: 7 local copies + 1 per weekday in Object Storage ---
 install -m 600 /tmp/careerpilot.par /etc/careerpilot-backup.par

@@ -68,7 +68,7 @@ jobs:
 
       - name: Cache OCI CLI
         if: steps.secrets.outputs.ready == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/ocienv
           key: ocicli-${{ runner.os }}-v1
@@ -150,7 +150,7 @@ jobs:
 
       - name: Check out CareerPilot app source
         if: steps.launch.outputs.state == 'deploy'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: ${{ env.APP_REPO }}
           ref: ${{ env.APP_BRANCH }}
@@ -160,7 +160,7 @@ jobs:
 
       - name: Check out deploy scripts
         if: steps.launch.outputs.state == 'deploy'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           path: ops
           sparse-checkout: deploy/oracle
@@ -177,7 +177,7 @@ jobs:
           set -euo pipefail
           IP=$(oci compute instance list-vnics --instance-id "$ID" --query 'data[0]."public-ip"' --raw-output)
           HOST="$(tr . - <<<"$IP").sslip.io"
-          echo "::add-mask::$IP"; echo "::add-mask::$(tr . - <<<"$IP")"; echo "::add-mask::$HOST"
+          echo "::add-mask::$IP"; echo "::add-mask::$(tr . - <<<"$IP")"; echo "::add-mask::$HOST"; echo "::add-mask::$(tr . - <<<"$IP").nip.io"
 
           # Off-VM backup target: private bucket (Always Free Object Storage) + write-only link for the VM.
           oci os bucket get --bucket-name careerpilot-backups >/dev/null 2>&1 || \
@@ -199,6 +199,7 @@ jobs:
           rm -f /tmp/careerpilot.env /tmp/careerpilot.par
 
           $SSH 'sudo bash /tmp/bootstrap.sh'
+          HOST=$($SSH cat /etc/careerpilot.host)
           set +e
           $SSH 'sudo bash /tmp/verify.sh' | tee /tmp/verify.out
           rc=${PIPESTATUS[0]}
