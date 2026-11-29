@@ -1,0 +1,218 @@
+# Keeps trying to launch CareerPilot AI on an Oracle Always Free A1 VM (Dubai) until a host is free,
+# then deploys it with HTTPS, sign-in, persistent data and nightly backups, verifies it,
+# and switches itself off. Only free resources are used; the PingSDR VM/network are never touched.
+#
+# This repo is public so GitHub Actions minutes are free; the app code stays in the private
+# Sadia-Saif/careerpilot-ai repo. Account IDs, IPs and the app URL are masked in public logs.
+#
+# Repository secrets:
+#   OCI_PRIVATE_KEY       private key of the Oracle API key used by this launcher
+#   CAREERPILOT_USER      CareerPilot sign-in username
+#   CAREERPILOT_PASSWORD  CareerPilot sign-in password (12+ characters, no single quote)
+#   APP_REPO_TOKEN        fine-grained GitHub token: read-only "Contents" on Sadia-Saif/careerpilot-ai
+# Repository variables (Settings > Secrets and variables > Actions > Variables):
+#   OCI_TENANCY, OCI_USER, OCI_FINGERPRINT, OCI_SUBNET_ID
+name: CareerPilot Oracle auto-launch
+
+on:
+  schedule:
+    - cron: "3-59/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: careerpilot-oracle-launch
+  cancel-in-progress: false
+
+env:
+  TENANCY: ${{ vars.OCI_TENANCY }}
+  OCI_USER: ${{ vars.OCI_USER }}
+  FINGERPRINT: ${{ vars.OCI_FINGERPRINT }}
+  REGION: me-dubai-1
+  SUBNET_ID: ${{ vars.OCI_SUBNET_ID }}
+  APP_REPO: Sadia-Saif/careerpilot-ai
+  INSTANCE_NAME: careerpilot-ai
+  APP_BRANCH: careerpilot-premium
+  DEDICATED_SSH_PUB: "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCvb1cpivXYILRE0raGw6r7kOu2QhrfOmi3rMFkL9w3RRZkckliYmoZ7oZJIrdSFnbI46QdUAkY5dl8uso4sOaodibEbRAVoPrKrqAAagSFzTAz/CP4e3unC/alZUB3AXJ8HbnNUd5yV1996KiYNAN+sS7gnPPhA7jgb9jfwvOYtUQN6X4ZVBFDUnjHJP8aJGIreXHj0KsBAd+qLh0C3N8dOonSFGhNMXgzZOxkiTiYCHyFWlmNmAUeb574FthYlQlbtk9EGJM7y/6T6ND0jzqGHFwQPcEPWvWwFIhB07fNK6jrqxJtU3PFK/FekFwiiNlHcdVtQWgoY4vi8NvQJLkmmwAlQkdV2yB63R3v39VQKxL1Du+7x4DFypWnnN/Un3EMb/30hLV7L0Jz2TFWTKNP3DDg3c8694CZrLtjTBaNNZbnFmhUEza4zLS/aP/wn813qql+sW56eLQSdeBVL1KTaUDDFmIiJlxMd2wsyITn8ODr/cW5kVi25VO2DzoCCB0= careerpilot-dedicated"
+
+jobs:
+  launch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Check secrets
+        id: secrets
+        env:
+          K: ${{ secrets.OCI_PRIVATE_KEY }}
+          U: ${{ secrets.CAREERPILOT_USER }}
+          P: ${{ secrets.CAREERPILOT_PASSWORD }}
+          G: ${{ secrets.APP_REPO_TOKEN }}
+        run: |
+          for v in "$TENANCY" "$OCI_USER" "$SUBNET_ID"; do if [ -n "$v" ]; then echo "::add-mask::$v"; fi; done
+          missing=""
+          [ -n "$G" ] || missing="$missing APP_REPO_TOKEN"
+          for v in TENANCY OCI_USER FINGERPRINT SUBNET_ID; do [ -n "${!v}" ] || missing="$missing var:$v"; done
+          [ -n "$K" ] || missing="$missing OCI_PRIVATE_KEY"
+          [ -n "$U" ] || missing="$missing CAREERPILOT_USER"
+          [ -n "$P" ] || missing="$missing CAREERPILOT_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::warning::Waiting for repository secrets/variables:$missing"
+            echo "ready=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          case "$P$U" in *"'"*) echo "::error::Username/password must not contain a single quote (')"; exit 1;; esac
+          [ "${#P}" -ge 12 ] || { echo "::error::CAREERPILOT_PASSWORD must be at least 12 characters"; exit 1; }
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Cache OCI CLI
+        if: steps.secrets.outputs.ready == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/ocienv
+          key: ocicli-${{ runner.os }}-v1
+
+      - name: Set up OCI CLI
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          K: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          [ -x ~/ocienv/bin/oci ] || { python3 -m venv ~/ocienv && ~/ocienv/bin/pip install -q oci-cli; }
+          echo "$HOME/ocienv/bin" >> "$GITHUB_PATH"
+          mkdir -p ~/.oci ~/.ssh && chmod 700 ~/.oci ~/.ssh
+          printf '%s\n' "$K" > ~/.oci/key.pem && chmod 600 ~/.oci/key.pem
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "$OCI_USER" "$FINGERPRINT" "$TENANCY" "$REGION" "$HOME/.oci/key.pem" > ~/.oci/config
+          chmod 600 ~/.oci/config
+          # The same RSA key doubles as the deploy SSH key, so a half-finished deploy can always be resumed.
+          openssl rsa -in ~/.oci/key.pem -traditional -out ~/.ssh/deploy 2>/dev/null && chmod 600 ~/.ssh/deploy
+          ssh-keygen -y -f ~/.ssh/deploy > ~/.ssh/deploy.pub
+
+      - name: Find existing VM or launch one if a free A1 host is available
+        id: launch
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          T="$TENANCY"
+          inst=$(oci compute instance list -c "$T" --display-name "$INSTANCE_NAME" --all \
+            --query "data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'] | [0]" --output json || echo null)
+          if [ -n "$inst" ] && [ "$inst" != "null" ]; then
+            id=$(jq -r .id <<<"$inst"); echo "::add-mask::$id"
+            if [ "$(jq -r '."freeform-tags".careerpilot // ""' <<<"$inst")" = "deployed" ]; then
+              echo "::notice::CareerPilot is already deployed. Nothing to do."
+              gh workflow disable "$GITHUB_WORKFLOW" -R "$GITHUB_REPOSITORY" || true
+              echo "state=done" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            echo "::notice::Found $INSTANCE_NAME not yet verified; resuming deploy."
+          else
+            AD=$(oci iam availability-domain list -c "$T" --query 'data[0].name' --raw-output)
+            status=$(oci compute compute-capacity-report create --compartment-id "$T" --availability-domain "$AD" \
+              --shape-availabilities '[{"instanceShape":"VM.Standard.A1.Flex","instanceShapeConfig":{"ocpus":1,"memoryInGBs":6}}]' \
+              --query 'data."shape-availabilities"[0]."availability-status"' --raw-output)
+            echo "::notice::A1 capacity in $AD at $(date -u +%H:%M) UTC: $status"
+            if [ "$status" != "AVAILABLE" ]; then echo "state=waiting" >> "$GITHUB_OUTPUT"; exit 0; fi
+
+            # Always Free guards: A1 <= 4 OCPU / 24 GB, block+boot storage <= 200 GB.
+            cores=$(oci limits resource-availability get --service-name compute --limit-name standard-a1-core-count -c "$T" --availability-domain "$AD" --query 'data.used' --raw-output)
+            mem=$(oci limits resource-availability get --service-name compute --limit-name standard-a1-memory-count -c "$T" --availability-domain "$AD" --query 'data.used' --raw-output)
+            disk=$(oci limits resource-availability get --service-name block-storage --limit-name total-free-storage-gb-regional -c "$T" --query 'data.used' --raw-output)
+            echo "Always Free usage before launch: A1 cores=$cores mem=$mem GB storage=$disk GB"
+            python3 - "$cores" "$mem" "$disk" <<'PY'
+          import sys
+          c, m, d = (float(x or 0) for x in sys.argv[1:])
+          if c + 1 > 4 or m + 6 > 24 or d + 50 > 200:
+              sys.exit("Launching would exceed Always Free limits - refusing.")
+          PY
+
+            IMG=$(oci compute image list -c "$T" --operating-system "Canonical Ubuntu" --operating-system-version "24.04" \
+              --shape VM.Standard.A1.Flex --sort-by TIMECREATED --sort-order DESC --limit 1 --query 'data[0].id' --raw-output)
+            printf '%s\n%s\n' "$DEDICATED_SSH_PUB" "$(cat ~/.ssh/deploy.pub)" > /tmp/keys.pub
+            if ! oci compute instance launch -c "$T" --availability-domain "$AD" --display-name "$INSTANCE_NAME" \
+                --shape VM.Standard.A1.Flex --shape-config '{"ocpus":1,"memoryInGBs":6}' \
+                --image-id "$IMG" --subnet-id "$SUBNET_ID" --assign-public-ip true \
+                --ssh-authorized-keys-file /tmp/keys.pub --freeform-tags '{"app":"careerpilot"}' \
+                --wait-for-state RUNNING --max-wait-seconds 900 --query 'data.id' --raw-output \
+                > /tmp/launch.out 2> /tmp/launch.err; then
+              if grep -qi "capacity" /tmp/launch.err; then
+                echo "::notice::Launch lost the race for capacity; will retry next run."
+                echo "state=waiting" >> "$GITHUB_OUTPUT"; exit 0
+              fi
+              cat /tmp/launch.err; exit 1
+            fi
+            id=$(grep -o 'ocid1.instance[^" ]*' /tmp/launch.out | head -1); echo "::add-mask::$id"
+            echo "::notice::Launched $INSTANCE_NAME"
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "state=deploy" >> "$GITHUB_OUTPUT"
+
+      - name: Check out CareerPilot app source
+        if: steps.launch.outputs.state == 'deploy'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.APP_REPO }}
+          ref: ${{ env.APP_BRANCH }}
+          token: ${{ secrets.APP_REPO_TOKEN }}
+          persist-credentials: false
+          path: app
+
+      - name: Check out deploy scripts
+        if: steps.launch.outputs.state == 'deploy'
+        uses: actions/checkout@v4
+        with:
+          path: ops
+          sparse-checkout: deploy/oracle
+          persist-credentials: false
+
+      - name: Deploy and verify
+        if: steps.launch.outputs.state == 'deploy'
+        env:
+          ID: ${{ steps.launch.outputs.id }}
+          U: ${{ secrets.CAREERPILOT_USER }}
+          P: ${{ secrets.CAREERPILOT_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          IP=$(oci compute instance list-vnics --instance-id "$ID" --query 'data[0]."public-ip"' --raw-output)
+          HOST="$(tr . - <<<"$IP").sslip.io"
+          echo "::add-mask::$IP"; echo "::add-mask::$(tr . - <<<"$IP")"; echo "::add-mask::$HOST"
+
+          # Off-VM backup target: private bucket (Always Free Object Storage) + write-only link for the VM.
+          oci os bucket get --bucket-name careerpilot-backups >/dev/null 2>&1 || \
+            oci os bucket create -c "$TENANCY" --name careerpilot-backups --public-access-type NoPublicAccess --storage-tier Standard >/dev/null
+          URI=$(oci os preauth-request create --bucket-name careerpilot-backups --name "careerpilot-vm-writer-$(date -u +%Y%m%d%H%M)" \
+            --access-type AnyObjectWrite --time-expires "$(date -u -d '+5 years' +%Y-%m-%dT%H:%M:%SZ)" --query 'data."access-uri"' --raw-output)
+          echo "::add-mask::$URI"
+
+          umask 077
+          git -C app archive --format=tar.gz -o /tmp/careerpilot-app.tgz HEAD
+          printf "BASIC_AUTH_USER='%s'\nBASIC_AUTH_PASSWORD='%s'\nJOBOPS_PUBLIC_BASE_URL=https://%s\n" "$U" "$P" "$HOST" > /tmp/careerpilot.env
+          echo "$HOST" > /tmp/careerpilot.host
+          echo "https://objectstorage.$REGION.oraclecloud.com$URI" > /tmp/careerpilot.par
+
+          SSH="ssh -i $HOME/.ssh/deploy -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ConnectTimeout=10 ubuntu@$IP"
+          for i in $(seq 1 60); do $SSH true 2>/dev/null && break; sleep 10; done
+          scp -i ~/.ssh/deploy -o StrictHostKeyChecking=accept-new /tmp/careerpilot-app.tgz /tmp/careerpilot.env \
+            /tmp/careerpilot.host /tmp/careerpilot.par ops/deploy/oracle/bootstrap.sh ops/deploy/oracle/verify.sh ubuntu@"$IP":/tmp/
+          rm -f /tmp/careerpilot.env /tmp/careerpilot.par
+
+          $SSH 'sudo bash /tmp/bootstrap.sh'
+          set +e
+          $SSH 'sudo bash /tmp/verify.sh' | tee /tmp/verify.out
+          rc=${PIPESTATUS[0]}
+          set -e
+
+          {
+            echo "## CareerPilot on Oracle Always Free"
+            echo "- URL: saved as the \`url\` tag on the $INSTANCE_NAME VM in the Oracle Console (hidden here because this repo is public)"
+            echo "- VM: $INSTANCE_NAME, VM.Standard.A1.Flex 1 OCPU / 6 GB, Ubuntu 24.04 ARM, UAE East (Dubai)"
+            echo '```'; grep '^VERIFY' /tmp/verify.out; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$rc" -ne 0 ]; then echo "::error::Verification failed; the next run will retry the deploy."; exit 1; fi
+          oci compute instance update --instance-id "$ID" --force \
+            --freeform-tags "{\"app\":\"careerpilot\",\"careerpilot\":\"deployed\",\"url\":\"https://$HOST\"}" >/dev/null
+          echo "::notice::CareerPilot is live (URL is in the VM's 'url' tag)."
+          gh workflow disable "$GITHUB_WORKFLOW" -R "$GITHUB_REPOSITORY" || true
