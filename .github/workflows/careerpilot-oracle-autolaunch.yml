@@ -2,6 +2,9 @@
 # then deploys it with HTTPS, sign-in, persistent data and nightly backups, verifies it,
 # and switches itself off. Only free resources are used; the PingSDR VM/network are never touched.
 #
+# How it waits: each run watches Oracle every 2 minutes for ~5.5 hours, then starts the next run
+# itself (workflow_dispatch). The 10-minute schedule is only a backup in case the chain breaks.
+#
 # This repo is public so GitHub Actions minutes are free; the app code stays in the private
 # Sadia-Saif/careerpilot-ai repo. Account IDs, IPs and the app URL are masked in public logs.
 #
@@ -36,12 +39,17 @@ env:
   APP_REPO: Sadia-Saif/careerpilot-ai
   INSTANCE_NAME: careerpilot-ai
   APP_BRANCH: careerpilot-premium
+  WATCH_MINUTES: "320"
+  CHECK_EVERY_SECONDS: "120"
   DEDICATED_SSH_PUB: "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCvb1cpivXYILRE0raGw6r7kOu2QhrfOmi3rMFkL9w3RRZkckliYmoZ7oZJIrdSFnbI46QdUAkY5dl8uso4sOaodibEbRAVoPrKrqAAagSFzTAz/CP4e3unC/alZUB3AXJ8HbnNUd5yV1996KiYNAN+sS7gnPPhA7jgb9jfwvOYtUQN6X4ZVBFDUnjHJP8aJGIreXHj0KsBAd+qLh0C3N8dOonSFGhNMXgzZOxkiTiYCHyFWlmNmAUeb574FthYlQlbtk9EGJM7y/6T6ND0jzqGHFwQPcEPWvWwFIhB07fNK6jrqxJtU3PFK/FekFwiiNlHcdVtQWgoY4vi8NvQJLkmmwAlQkdV2yB63R3v39VQKxL1Du+7x4DFypWnnN/Un3EMb/30hLV7L0Jz2TFWTKNP3DDg3c8694CZrLtjTBaNNZbnFmhUEza4zLS/aP/wn813qql+sW56eLQSdeBVL1KTaUDDFmIiJlxMd2wsyITn8ODr/cW5kVi25VO2DzoCCB0= careerpilot-dedicated"
 
 jobs:
-  launch:
+  watch:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 345
+    outputs:
+      state: ${{ steps.launch.outputs.state }}
+      id: ${{ steps.launch.outputs.id }}
     steps:
       - name: Check secrets
         id: secrets
@@ -89,7 +97,7 @@ jobs:
           openssl rsa -in ~/.oci/key.pem -traditional -out ~/.ssh/deploy 2>/dev/null && chmod 600 ~/.ssh/deploy
           ssh-keygen -y -f ~/.ssh/deploy > ~/.ssh/deploy.pub
 
-      - name: Find existing VM or launch one if a free A1 host is available
+      - name: Watch for a free A1 host and launch the VM
         id: launch
         if: steps.secrets.outputs.ready == 'true'
         env:
@@ -98,7 +106,7 @@ jobs:
           set -euo pipefail
           T="$TENANCY"
           inst=$(oci compute instance list -c "$T" --display-name "$INSTANCE_NAME" --all \
-            --query "data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'] | [0]" --output json || echo null)
+            --query "data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'] | [0]" --output json 2>/dev/null || true)
           if [ -n "$inst" ] && [ "$inst" != "null" ]; then
             id=$(jq -r .id <<<"$inst"); echo "::add-mask::$id"
             if [ "$(jq -r '."freeform-tags".careerpilot // ""' <<<"$inst")" = "deployed" ]; then
@@ -107,49 +115,91 @@ jobs:
               echo "state=done" >> "$GITHUB_OUTPUT"; exit 0
             fi
             echo "::notice::Found $INSTANCE_NAME not yet verified; resuming deploy."
-          else
-            AD=$(oci iam availability-domain list -c "$T" --query 'data[0].name' --raw-output)
+            echo "id=$id" >> "$GITHUB_OUTPUT"; echo "state=deploy" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          AD=$(oci iam availability-domain list -c "$T" --query 'data[0].name' --raw-output)
+          IMG=$(oci compute image list -c "$T" --operating-system "Canonical Ubuntu" --operating-system-version "24.04" \
+            --shape VM.Standard.A1.Flex --sort-by TIMECREATED --sort-order DESC --limit 1 --query 'data[0].id' --raw-output)
+          printf '%s\n%s\n' "$DEDICATED_SSH_PUB" "$(cat ~/.ssh/deploy.pub)" > /tmp/keys.pub
+          deadline=$(( $(date +%s) + WATCH_MINUTES * 60 ))
+          n=0
+          while :; do
+            n=$((n + 1))
             status=$(oci compute compute-capacity-report create --compartment-id "$T" --availability-domain "$AD" \
               --shape-availabilities '[{"instanceShape":"VM.Standard.A1.Flex","instanceShapeConfig":{"ocpus":1,"memoryInGBs":6}}]' \
-              --query 'data."shape-availabilities"[0]."availability-status"' --raw-output)
-            echo "::notice::A1 capacity in $AD at $(date -u +%H:%M) UTC: $status"
-            if [ "$status" != "AVAILABLE" ]; then echo "state=waiting" >> "$GITHUB_OUTPUT"; exit 0; fi
-
-            # Always Free guards: A1 <= 4 OCPU / 24 GB, block+boot storage <= 200 GB.
-            cores=$(oci limits resource-availability get --service-name compute --limit-name standard-a1-core-count -c "$T" --availability-domain "$AD" --query 'data.used' --raw-output)
-            mem=$(oci limits resource-availability get --service-name compute --limit-name standard-a1-memory-count -c "$T" --availability-domain "$AD" --query 'data.used' --raw-output)
-            disk=$(oci limits resource-availability get --service-name block-storage --limit-name total-free-storage-gb-regional -c "$T" --query 'data.used' --raw-output)
-            echo "Always Free usage before launch: A1 cores=$cores mem=$mem GB storage=$disk GB"
-            python3 - "$cores" "$mem" "$disk" <<'PY'
-          import sys
-          c, m, d = (float(x or 0) for x in sys.argv[1:])
-          if c + 1 > 4 or m + 6 > 24 or d + 50 > 200:
-              sys.exit("Launching would exceed Always Free limits - refusing.")
-          PY
-
-            IMG=$(oci compute image list -c "$T" --operating-system "Canonical Ubuntu" --operating-system-version "24.04" \
-              --shape VM.Standard.A1.Flex --sort-by TIMECREATED --sort-order DESC --limit 1 --query 'data[0].id' --raw-output)
-            printf '%s\n%s\n' "$DEDICATED_SSH_PUB" "$(cat ~/.ssh/deploy.pub)" > /tmp/keys.pub
-            if ! oci compute instance launch -c "$T" --availability-domain "$AD" --display-name "$INSTANCE_NAME" \
-                --shape VM.Standard.A1.Flex --shape-config '{"ocpus":1,"memoryInGBs":6}' \
-                --image-id "$IMG" --subnet-id "$SUBNET_ID" --assign-public-ip true \
-                --ssh-authorized-keys-file /tmp/keys.pub --freeform-tags '{"app":"careerpilot"}' \
-                --wait-for-state RUNNING --max-wait-seconds 900 --query 'data.id' --raw-output \
-                > /tmp/launch.out 2> /tmp/launch.err; then
-              if grep -qi "capacity" /tmp/launch.err; then
-                echo "::notice::Launch lost the race for capacity; will retry next run."
-                echo "state=waiting" >> "$GITHUB_OUTPUT"; exit 0
-              fi
-              cat /tmp/launch.err; exit 1
+              --query 'data."shape-availabilities"[0]."availability-status"' --raw-output 2>/dev/null || echo CHECK_ERROR)
+            if [ "$n" -eq 1 ] || [ $((n % 15)) -eq 0 ] || [ "$status" = "AVAILABLE" ]; then
+              echo "check #$n at $(date -u +%H:%M) UTC: A1 $status"
             fi
-            id=$(grep -o 'ocid1.instance[^" ]*' /tmp/launch.out | head -1); echo "::add-mask::$id"
-            echo "::notice::Launched $INSTANCE_NAME"
-          fi
-          echo "id=$id" >> "$GITHUB_OUTPUT"
-          echo "state=deploy" >> "$GITHUB_OUTPUT"
+
+            if [ "$status" = "AVAILABLE" ]; then
+              # Always Free guards: A1 <= 4 OCPU / 24 GB, block+boot storage <= 200 GB.
+              cores=$(oci limits resource-availability get --service-name compute --limit-name standard-a1-core-count -c "$T" --availability-domain "$AD" --query 'data.used' --raw-output)
+              mem=$(oci limits resource-availability get --service-name compute --limit-name standard-a1-memory-count -c "$T" --availability-domain "$AD" --query 'data.used' --raw-output)
+              disk=$(oci limits resource-availability get --service-name block-storage --limit-name total-free-storage-gb-regional -c "$T" --query 'data.used' --raw-output)
+              echo "Always Free usage before launch: A1 cores=$cores mem=$mem GB storage=$disk GB"
+              python3 -c 'import sys; c,m,d=(float(x or 0) for x in sys.argv[1:]); sys.exit(0 if (c+1<=4 and m+6<=24 and d+50<=200) else "Launching would exceed Always Free limits - refusing.")' "$cores" "$mem" "$disk"
+
+              if oci compute instance launch -c "$T" --availability-domain "$AD" --display-name "$INSTANCE_NAME" \
+                  --shape VM.Standard.A1.Flex --shape-config '{"ocpus":1,"memoryInGBs":6}' \
+                  --image-id "$IMG" --subnet-id "$SUBNET_ID" --assign-public-ip true \
+                  --ssh-authorized-keys-file /tmp/keys.pub --freeform-tags '{"app":"careerpilot"}' \
+                  --wait-for-state RUNNING --max-wait-seconds 900 --query 'data.id' --raw-output \
+                  > /tmp/launch.out 2> /tmp/launch.err; then
+                id=$(grep -o 'ocid1.instance[^" ]*' /tmp/launch.out | head -1); echo "::add-mask::$id"
+                echo "::notice::Launched $INSTANCE_NAME at $(date -u +%H:%M) UTC after $n checks"
+                echo "id=$id" >> "$GITHUB_OUTPUT"; echo "state=deploy" >> "$GITHUB_OUTPUT"; exit 0
+              fi
+              if grep -qi "capacity" /tmp/launch.err; then
+                echo "Launch lost the race for capacity; still watching."
+              else
+                cat /tmp/launch.err; exit 1
+              fi
+            fi
+
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::notice::No free A1 host after $n checks (last $(date -u +%H:%M) UTC). Handing over to the next run."
+              echo "state=waiting" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            sleep "$CHECK_EVERY_SECONDS"
+          done
+
+      - name: Start the next watch run
+        if: steps.launch.outputs.state == 'waiting'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run "$GITHUB_WORKFLOW" -R "$GITHUB_REPOSITORY" --ref main
+
+  deploy:
+    needs: watch
+    if: needs.watch.outputs.state == 'deploy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Mask account IDs
+        run: for v in "$TENANCY" "$OCI_USER" "$SUBNET_ID"; do if [ -n "$v" ]; then echo "::add-mask::$v"; fi; done
+
+      - name: Cache OCI CLI
+        uses: actions/cache@v5
+        with:
+          path: ~/ocienv
+          key: ocicli-${{ runner.os }}-v1
+
+      - name: Set up OCI CLI and deploy key
+        env:
+          K: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          [ -x ~/ocienv/bin/oci ] || { python3 -m venv ~/ocienv && ~/ocienv/bin/pip install -q oci-cli; }
+          echo "$HOME/ocienv/bin" >> "$GITHUB_PATH"
+          mkdir -p ~/.oci ~/.ssh && chmod 700 ~/.oci ~/.ssh
+          printf '%s\n' "$K" > ~/.oci/key.pem && chmod 600 ~/.oci/key.pem
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "$OCI_USER" "$FINGERPRINT" "$TENANCY" "$REGION" "$HOME/.oci/key.pem" > ~/.oci/config
+          chmod 600 ~/.oci/config
+          openssl rsa -in ~/.oci/key.pem -traditional -out ~/.ssh/deploy 2>/dev/null && chmod 600 ~/.ssh/deploy
 
       - name: Check out CareerPilot app source
-        if: steps.launch.outputs.state == 'deploy'
         uses: actions/checkout@v5
         with:
           repository: ${{ env.APP_REPO }}
@@ -159,7 +209,6 @@ jobs:
           path: app
 
       - name: Check out deploy scripts
-        if: steps.launch.outputs.state == 'deploy'
         uses: actions/checkout@v5
         with:
           path: ops
@@ -167,14 +216,14 @@ jobs:
           persist-credentials: false
 
       - name: Deploy and verify
-        if: steps.launch.outputs.state == 'deploy'
         env:
-          ID: ${{ steps.launch.outputs.id }}
+          ID: ${{ needs.watch.outputs.id }}
           U: ${{ secrets.CAREERPILOT_USER }}
           P: ${{ secrets.CAREERPILOT_PASSWORD }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          echo "::add-mask::$ID"
           IP=$(oci compute instance list-vnics --instance-id "$ID" --query 'data[0]."public-ip"' --raw-output)
           HOST="$(tr . - <<<"$IP").sslip.io"
           echo "::add-mask::$IP"; echo "::add-mask::$(tr . - <<<"$IP")"; echo "::add-mask::$HOST"; echo "::add-mask::$(tr . - <<<"$IP").nip.io"
@@ -212,7 +261,11 @@ jobs:
             echo '```'; grep '^VERIFY' /tmp/verify.out; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "$rc" -ne 0 ]; then echo "::error::Verification failed; the next run will retry the deploy."; exit 1; fi
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::Verification failed; restarting the launcher to retry the deploy."
+            gh workflow run "$GITHUB_WORKFLOW" -R "$GITHUB_REPOSITORY" --ref main || true
+            exit 1
+          fi
           oci compute instance update --instance-id "$ID" --force \
             --freeform-tags "{\"app\":\"careerpilot\",\"careerpilot\":\"deployed\",\"url\":\"https://$HOST\"}" >/dev/null
           echo "::notice::CareerPilot is live (URL is in the VM's 'url' tag)."
