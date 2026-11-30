@@ -122,44 +122,53 @@ jobs:
           IMG=$(oci compute image list -c "$T" --operating-system "Canonical Ubuntu" --operating-system-version "24.04" \
             --shape VM.Standard.A1.Flex --sort-by TIMECREATED --sort-order DESC --limit 1 --query 'data[0].id' --raw-output)
           printf '%s\n%s\n' "$DEDICATED_SSH_PUB" "$(cat ~/.ssh/deploy.pub)" > /tmp/keys.pub
+          # Always Free guards (checked once per run): A1 <= 4 OCPU / 24 GB, block+boot storage <= 200 GB.
+          cores=$(oci limits resource-availability get --service-name compute --limit-name standard-a1-core-count -c "$T" --availability-domain "$AD" --query 'data.used' --raw-output)
+          mem=$(oci limits resource-availability get --service-name compute --limit-name standard-a1-memory-count -c "$T" --availability-domain "$AD" --query 'data.used' --raw-output)
+          disk=$(oci limits resource-availability get --service-name block-storage --limit-name total-free-storage-gb-regional -c "$T" --query 'data.used' --raw-output)
+          echo "Always Free usage: A1 cores=$cores mem=$mem GB storage=$disk GB"
+          python3 -c 'import sys; c,m,d=(float(x or 0) for x in sys.argv[1:]); sys.exit(0 if (c+1<=4 and m+6<=24 and d+50<=200) else "Launching would exceed Always Free limits - refusing.")' "$cores" "$mem" "$disk"
+
           deadline=$(( $(date +%s) + WATCH_MINUTES * 60 ))
           n=0
           while :; do
             n=$((n + 1))
-            status=$(oci compute compute-capacity-report create --compartment-id "$T" --availability-domain "$AD" \
-              --shape-availabilities '[{"instanceShape":"VM.Standard.A1.Flex","instanceShapeConfig":{"ocpus":1,"memoryInGBs":6}}]' \
-              --query 'data."shape-availabilities"[0]."availability-status"' --raw-output 2>/dev/null || echo CHECK_ERROR)
-            if [ "$n" -eq 1 ] || [ $((n % 15)) -eq 0 ] || [ "$status" = "AVAILABLE" ]; then
-              echo "check #$n at $(date -u +%H:%M) UTC: A1 $status"
+            # A VM may also be launched by hand (e.g. from Cloud Shell); if one exists, deploy to it.
+            inst=$(oci compute instance list -c "$T" --display-name "$INSTANCE_NAME" --all \
+              --query "data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'] | [0].id" --raw-output 2>/dev/null || true)
+            if [ -n "$inst" ] && [ "$inst" != "null" ]; then
+              echo "::add-mask::$inst"
+              echo "::notice::Found $INSTANCE_NAME (launched outside this run); deploying to it."
+              oci compute instance get --instance-id "$inst" >/dev/null
+              for i in $(seq 1 60); do
+                st=$(oci compute instance get --instance-id "$inst" --query 'data."lifecycle-state"' --raw-output)
+                [ "$st" = RUNNING ] && break; sleep 15
+              done
+              echo "id=$inst" >> "$GITHUB_OUTPUT"; echo "state=deploy" >> "$GITHUB_OUTPUT"; exit 0
             fi
 
-            if [ "$status" = "AVAILABLE" ]; then
-              # Always Free guards: A1 <= 4 OCPU / 24 GB, block+boot storage <= 200 GB.
-              cores=$(oci limits resource-availability get --service-name compute --limit-name standard-a1-core-count -c "$T" --availability-domain "$AD" --query 'data.used' --raw-output)
-              mem=$(oci limits resource-availability get --service-name compute --limit-name standard-a1-memory-count -c "$T" --availability-domain "$AD" --query 'data.used' --raw-output)
-              disk=$(oci limits resource-availability get --service-name block-storage --limit-name total-free-storage-gb-regional -c "$T" --query 'data.used' --raw-output)
-              echo "Always Free usage before launch: A1 cores=$cores mem=$mem GB storage=$disk GB"
-              python3 -c 'import sys; c,m,d=(float(x or 0) for x in sys.argv[1:]); sys.exit(0 if (c+1<=4 and m+6<=24 and d+50<=200) else "Launching would exceed Always Free limits - refusing.")' "$cores" "$mem" "$disk"
-
-              if oci compute instance launch -c "$T" --availability-domain "$AD" --display-name "$INSTANCE_NAME" \
-                  --shape VM.Standard.A1.Flex --shape-config '{"ocpus":1,"memoryInGBs":6}' \
-                  --image-id "$IMG" --subnet-id "$SUBNET_ID" --assign-public-ip true \
-                  --ssh-authorized-keys-file /tmp/keys.pub --freeform-tags '{"app":"careerpilot"}' \
-                  --wait-for-state RUNNING --max-wait-seconds 900 --query 'data.id' --raw-output \
-                  > /tmp/launch.out 2> /tmp/launch.err; then
-                id=$(grep -o 'ocid1.instance[^" ]*' /tmp/launch.out | head -1); echo "::add-mask::$id"
-                echo "::notice::Launched $INSTANCE_NAME at $(date -u +%H:%M) UTC after $n checks"
-                echo "id=$id" >> "$GITHUB_OUTPUT"; echo "state=deploy" >> "$GITHUB_OUTPUT"; exit 0
-              fi
-              if grep -qi "capacity" /tmp/launch.err; then
-                echo "Launch lost the race for capacity; still watching."
-              else
-                cat /tmp/launch.err; exit 1
-              fi
+            # Real launch attempt every time: the capacity report is only an estimate.
+            if oci compute instance launch -c "$T" --availability-domain "$AD" --display-name "$INSTANCE_NAME" \
+                --shape VM.Standard.A1.Flex --shape-config '{"ocpus":1,"memoryInGBs":6}' \
+                --image-id "$IMG" --subnet-id "$SUBNET_ID" --assign-public-ip true \
+                --ssh-authorized-keys-file /tmp/keys.pub --freeform-tags '{"app":"careerpilot"}' \
+                --wait-for-state RUNNING --max-wait-seconds 900 --query 'data.id' --raw-output \
+                > /tmp/launch.out 2> /tmp/launch.err; then
+              id=$(grep -o 'ocid1.instance[^" ]*' /tmp/launch.out | head -1); echo "::add-mask::$id"
+              echo "::notice::Launched $INSTANCE_NAME at $(date -u +%H:%M) UTC after $n attempts"
+              echo "id=$id" >> "$GITHUB_OUTPUT"; echo "state=deploy" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            if grep -qi "capacity" /tmp/launch.err; then result="OUT_OF_HOST_CAPACITY"
+            elif grep -qiE "TooManyRequests|429" /tmp/launch.err; then result="RATE_LIMITED"; sleep 60
+            elif grep -qiE "LimitExceeded|QuotaExceeded" /tmp/launch.err; then cat /tmp/launch.err; exit 1
+            else result="OTHER_ERROR"; grep -E '"(code|message)"' /tmp/launch.err | head -2 || true
+            fi
+            if [ "$n" -eq 1 ] || [ $((n % 15)) -eq 0 ] || [ "$result" != "OUT_OF_HOST_CAPACITY" ]; then
+              echo "attempt #$n at $(date -u +%H:%M) UTC: $result"
             fi
 
             if [ "$(date +%s)" -ge "$deadline" ]; then
-              echo "::notice::No free A1 host after $n checks (last $(date -u +%H:%M) UTC). Handing over to the next run."
+              echo "::notice::No free A1 host after $n launch attempts (last $(date -u +%H:%M) UTC). Handing over to the next run."
               echo "state=waiting" >> "$GITHUB_OUTPUT"; exit 0
             fi
             sleep "$CHECK_EVERY_SECONDS"
